@@ -9,6 +9,7 @@ import sys
 import pytest
 
 from agent import secret_scope
+from agent.vault_backends import unlock
 from agent.vault_backends.base import UnlockRequired
 from agent.vault_backends.onepassword import OnePasswordLoginBackend
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -52,9 +53,12 @@ args = sys.argv[1:]
 token = os.environ.get("OP_SERVICE_ACCOUNT_TOKEN")
 identity = next((name for name in ("a", "b")
                  if token == "dummy-profile-" + name + "-token"), None)
+if token is None and os.environ.get("OP_SESSION") == "dummy-personal-session":
+    identity = "personal"
 record = {"argv": args, "identity": identity, "stdin_eof": sys.stdin.read() == "",
           "unexpected_env": sorted(k for k in os.environ
-              if k.startswith("OP_CONNECT_") or k.startswith("OP_SESSION")
+              if k.startswith("OP_CONNECT_")
+              or (k.startswith("OP_SESSION") and not (k == "OP_SESSION" and identity == "personal"))
               or k == "UNRELATED_API_KEY")}
 with (root / "audit.jsonl").open("a") as stream:
     stream.write(json.dumps(record) + "\n")
@@ -124,7 +128,8 @@ def assert_no_secret_diagnostics(capfd, caplog, *diagnostics):
     captured = capfd.readouterr()
     text = captured.out + captured.err + caplog.text + repr(diagnostics)
     for secret in ("dummy-profile-a-token", "dummy-profile-b-token", "dummy-launch-token",
-                   "dummy-launch-connect-token", "dummy-launch-session", "dummy-password"):
+                   "dummy-launch-connect-token", "dummy-launch-session", "dummy-password",
+                   "dummy-personal-session", "123456"):
         assert secret not in text
 
 
@@ -183,3 +188,34 @@ def test_real_subprocess_auth_is_scoped_and_empty_profile_fails_closed(fake_op, 
     assert calls() == before
     assert all(row["stdin_eof"] and not row["unexpected_env"] for row in before)
     assert_no_secret_diagnostics(capfd, caplog, str(error.value), str(unscoped.value), before)
+
+
+def test_real_subprocess_personal_session_survives_fresh_backend_until_lock(fake_op, capfd, caplog):
+    profile, calls, _ = fake_op
+    with profile("empty") as backend:
+        assert not backend.is_unlocked()
+        assert unlock.store_session_token("onepassword", "dummy-personal-session")
+        try:
+            # Reconstruct the backend as a later fill request would, without listing first.
+            fresh = OnePasswordLoginBackend(backend.cfg)
+            assert fresh.is_unlocked()
+            assert fresh.resolve_password("op:item-b") == "dummy-password"
+            assert fresh.resolve_otp("op:item-b") == "123456"
+            before = calls()
+            assert [row["argv"] for row in before] == [
+                ["item", "list", "--categories", "Login", "--format", "json"],
+                ["item", "get", "item-b", "--vault", "vault-b", "--fields", "label=password", "--reveal"],
+                ["item", "list", "--categories", "Login", "--format", "json"],
+                ["item", "get", "item-b", "--vault", "vault-b", "--otp"],
+            ]
+            assert all(row["identity"] == "personal" and row["stdin_eof"]
+                       and not row["unexpected_env"] for row in before)
+            unlock.lock("onepassword")
+            assert not fresh.is_unlocked()
+            with pytest.raises(UnlockRequired) as error:
+                fresh.resolve_password("op:item-b")
+            assert fresh.resolve_otp("op:item-b") is None
+            assert calls() == before  # Lock must refuse before spawning another child.
+            assert_no_secret_diagnostics(capfd, caplog, str(error.value), before)
+        finally:
+            unlock.lock("onepassword")
