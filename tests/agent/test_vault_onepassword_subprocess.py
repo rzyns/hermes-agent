@@ -86,6 +86,15 @@ else:
     sys.exit(2)
 ''')
     executable.chmod(0o700)
+    # Windows cannot execute a shebang script. Only substitute the interpreter
+    # launch; keep the real run_cli transport, child environment and stdin path.
+    from agent.secret_sources.base import run_cli
+
+    def run_fake_op(argv, **kwargs):
+        assert argv[0] == str(executable)
+        return run_cli([sys.executable, str(executable), *argv[1:]], **kwargs)
+
+    monkeypatch.setattr("agent.vault_backends.onepassword.run_cli", run_fake_op)
     caplog.set_level(logging.DEBUG)
     previous = secret_scope.is_multiplex_active()
     secret_scope.set_multiplex_active(True)
@@ -119,10 +128,6 @@ def assert_no_secret_diagnostics(capfd, caplog, *diagnostics):
         assert secret not in text
 
 
-@pytest.mark.parametrize("fake_op", [
-    pytest.param(None, marks=pytest.mark.linux_only, id="linux"),
-    pytest.param(None, marks=pytest.mark.macos_only, id="macos"),
-], indirect=True)
 def test_real_subprocess_selects_fresh_vault_and_keeps_secrets_private(fake_op, capfd, caplog):
     profile, calls, state = fake_op
     with profile("a") as backend:
@@ -155,10 +160,6 @@ def test_real_subprocess_selects_fresh_vault_and_keeps_secrets_private(fake_op, 
     assert_no_secret_diagnostics(capfd, caplog, metadata, str(error.value), str(ambiguous.value), rows)
 
 
-@pytest.mark.parametrize("fake_op", [
-    pytest.param(None, marks=pytest.mark.linux_only, id="linux"),
-    pytest.param(None, marks=pytest.mark.macos_only, id="macos"),
-], indirect=True)
 def test_real_subprocess_auth_is_scoped_and_empty_profile_fails_closed(fake_op, capfd, caplog):
     profile, calls, _ = fake_op
     for name in ("a", "b", "a"):

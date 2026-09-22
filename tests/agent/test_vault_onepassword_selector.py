@@ -78,12 +78,15 @@ def test_invalid_handles_fail_before_cli(backend, handle):
     backend._run.assert_not_called()
 
 
-def test_personal_session_without_vault_keeps_unscoped_read(backend):
+@pytest.mark.parametrize("method,flags,value", [
+    ("resolve_password", ("--fields", "label=password", "--reveal"), "dummy-password"),
+    ("resolve_otp", ("--otp",), "123456"),
+])
+def test_personal_session_without_vault_keeps_unscoped_read(backend, method, flags, value):
     backend._service_token = ""
-    backend._run.side_effect = [json.dumps([item(vault="")]), "dummy-password\n"]
-    assert backend.resolve_password("op:item-a") == "dummy-password"
-    assert backend._run.call_args.args == (
-        "item", "get", "item-a", "--fields", "label=password", "--reveal")
+    backend._run.side_effect = [json.dumps([item(vault="")]), value + "\n"]
+    assert getattr(backend, method)("op:item-a") == value
+    assert backend._run.call_args.args == ("item", "get", "item-a", *flags)
 
 
 def test_fresh_backend_does_not_depend_on_listing_cache(backend):
