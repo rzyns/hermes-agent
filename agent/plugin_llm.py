@@ -487,14 +487,21 @@ class PluginLlm:
         self, messages: list[dict[str, Any]], *, provider: Optional[str] = None, model: Optional[str] = None,
         temperature: Optional[float] = None, max_tokens: Optional[int] = None,
         timeout: Optional[float] = None, agent_id: Optional[str] = None, profile: Optional[str] = None,
-        purpose: Optional[str] = None, task: Optional[str] = None,
+        purpose: Optional[str] = None, task: Optional[str] = None, strict_route: bool = False,
     ) -> PluginLlmCompleteResult:
         """Run a host-owned chat completion against the user's active model.
 
         ``provider``/``model``/``agent_id``/``profile`` are each gated by
         ``plugins.entries.<id>.llm.allow_*_override``. ``task`` routes through a
-        plugin-registered auxiliary slot (see :func:`_check_task`)."""
+        plugin-registered auxiliary slot (see :func:`_check_task`).
+        ``strict_route=True`` pins a qualified direct text route with no recovery;
+        currently only explicit DeepSeek/model with no task/profile is supported.
+        Unsupported routes fail closed (see the plugin LLM access guide)."""
         agent, kw = self._gate(provider, model, agent_id, profile, task, messages, temperature, max_tokens, timeout)
+        if strict_route:
+            if profile:
+                raise ValueError("strict_route does not support auth profile overrides")
+            kw["strict_route"] = strict_route
         return self._finish("complete", agent, kw, self._invoke_sync(kw), purpose)
 
     def complete_structured(
@@ -517,10 +524,14 @@ class PluginLlm:
         self, messages: list[dict[str, Any]], *, provider: Optional[str] = None, model: Optional[str] = None,
         temperature: Optional[float] = None, max_tokens: Optional[int] = None,
         timeout: Optional[float] = None, agent_id: Optional[str] = None, profile: Optional[str] = None,
-        purpose: Optional[str] = None, task: Optional[str] = None,
+        purpose: Optional[str] = None, task: Optional[str] = None, strict_route: bool = False,
     ) -> PluginLlmCompleteResult:
         """Async sibling of :meth:`complete`."""
         agent, kw = self._gate(provider, model, agent_id, profile, task, messages, temperature, max_tokens, timeout)
+        if strict_route:
+            if profile:
+                raise ValueError("strict_route does not support auth profile overrides")
+            kw["strict_route"] = strict_route
         return self._finish("acomplete", agent, kw, await self._invoke_async(kw), purpose)
 
     async def acomplete_structured(
@@ -594,7 +605,8 @@ class PluginLlm:
         route_info: Optional[dict[str, str]] = {} if kw["task"] else None
         return dict(task=kw["task"], provider=kw["provider_override"], model=kw["model_override"],
                     messages=kw["messages"], temperature=kw["temperature"], max_tokens=kw["max_tokens"],
-                    timeout=kw["timeout"], extra_body=merged_extra or None, route_info=route_info), route_info
+                    timeout=kw["timeout"], extra_body=merged_extra or None, route_info=route_info,
+                    **({"strict_route": True} if kw.get("strict_route") else {})), route_info
 
     @staticmethod
     def _attributed(kw: dict[str, Any], response: Any, route_info: Optional[dict[str, str]]) -> tuple[str, str, Any]:

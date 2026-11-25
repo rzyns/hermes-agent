@@ -52,6 +52,103 @@ return result.text
 and in `result.audit` so operators can see which plugin made which
 call. Optional but recommended for anything that fires often.
 
+## Opt-in strict text route (no fallback)
+
+`complete(..., strict_route=True)` and `await acomplete(..., strict_route=True)`
+are a deliberately narrow alternative to the default recovery policy:
+
+```python
+result = ctx.llm.complete(
+    messages=[{"role": "user", "content": writer_input}],
+    provider="deepseek",
+    model="deepseek-chat",  # use the exact operator-approved wire id
+    strict_route=True,
+    timeout=30,
+    max_tokens=512,
+    purpose="writer",
+)
+```
+
+The existing provider/model override grants and allowlists **still apply**.
+Strict mode does not grant permission to use any model or credentials. The default
+(`False`) retains existing routing, credential recovery and fallback behavior.
+
+### Qualified scope
+
+Currently strict mode supports only the canonical `deepseek` provider, an explicit
+model id (letters/digits/underscore/dot/hyphen; not `auto`, `default`, or `latest`),
+text messages, no auxiliary task and no auth-profile override. It requires the
+unwrapped OpenAI Chat Completions SDK client at `https://api.deepseek.com` or
+`https://api.deepseek.com/v1`, with SDK retries and HTTP redirects disabled, no
+HTTP auth flow/request hooks, and a static host-resolved credential. Unsupported
+clients/configuration fail closed rather than silently widening this scope.
+Before cache lookup, pool access or client/credential resolution, strict admission
+uses the existing credential-free effective custom-provider lookup to reject an
+active same-name `providers.deepseek` shadow. The same precedence rules apply to
+enabled, disabled and tuning-only entries; strict mode does not silently choose
+the built-in instead of an effective custom entry. Admission retains a private
+copy of that config. At entry to the actual cached-client resolver, observed
+config drift is refused with the value-free diagnostic
+`strict_route configuration changed before credential resolution`, before cache
+key hints, pools or credentials are consulted. The existing `frozen_runtime_config`
+scope then binds custom-route selection and config-based pool seeding throughout
+that cache lookup/construction to the admitted copy; downstream custom resolution
+does not reload a different live route. Configured model header overrides are
+refused at the admission boundary.
+
+This is a bound custom-route/config decision, not a filesystem lock or a promise
+to detect every later external edit. It does not snapshot auth-store contents,
+process environment, or provider-extension behavior. A later file edit cannot
+retarget the custom-selector decision inside this resolution scope; changes to
+other host credential sources are outside this specific interleaving proof.
+
+The direct registry construction path marks its result after async reconstruction;
+strict validation requires that provenance even when an ordinary nonstrict call
+warmed the cache. A custom client left cached after its config entry is removed
+therefore does not become canonical merely because its name/SDK/URL match. Final
+client checks reject SDK custom default headers (including Authorization), default
+query parameters and known no-auth/empty/sentinel credentials, both before dispatch
+and at the guarded provider callback. SDK-generated protocol headers remain valid;
+this is not proof that a non-placeholder credential is valid at the server.
+Structured methods do not expose this option.
+
+Hermes uses its existing auth/client resolution and request shaping, but:
+
+- rejects missing credentials before the configured/auto fallback selection;
+- rejects changed effective provider, resolved/default model, unsupported adapter,
+  endpoint, or final request model before a send;
+- rejects opaque extra-body/header overrides, including nested model overrides;
+- keeps Relay and auxiliary observer hooks, but guards the final provider callback
+  **after** Relay rewriting: substituted requests and repeat callbacks are refused;
+- sends at most once through that callback and the SDK. It does not enter the
+  transient retry, parameter repair, credential refresh/rotation, alternate-model,
+  configured-provider, auto-discovery or main-agent recovery ladders after failure.
+  It also bypasses progress-helper streaming negotiation and credit-limit retries.
+
+`RuntimeError` reports an unavailable primary; `ValueError` reports an unsupported
+or changed strict route. Provider/transport/invalid-response errors propagate
+without another selection or send. A failure is not a reason to retry in plugin
+code unless the operator has separately authorized that new call.
+
+### Limits and offline evidence
+
+This is a **client-side route pin**, not a guarantee about provider-side aliases,
+server/proxy internals, response model naming, cost/spend limits, exactly-once
+server execution after a timeout, or scheduler approval. No claim is made for OAuth,
+Codex/Responses/Anthropic/Bedrock/native-provider adapters, aggregator or virtual
+routes; these are rejected rather than assumed to have safe inner recovery.
+A custom host HTTP transport is still trusted host infrastructure, not a sandbox
+against malicious transport code or an in-process plugin mutating SDK objects.
+
+`tests/agent/test_plugin_llm_strict_route.py` runs the real facade, trust reader,
+route planning and host dispatcher into real sync/async SDKs backed by synthetic
+HTTP transports. It proves legacy missing-credential fallback and default
+post-failure fallback as positive controls; strict success, timeout/capacity/auth/
+malformed failure, missing credentials, route/model changes and trust refusal;
+and guarded synthetic Relay rewrite/re-entry attempts. No provider is contacted.
+The Relay mutation tests simulate the pipeline at its callback seam, not a live
+managed Relay deployment qualification.
+
 ## Structured output
 
 When the plugin needs a typed answer, switch to the structured lane:

@@ -5127,7 +5127,8 @@ def _resolve_api_key_branch(req: _ResolveRequest, pconfig: Any, resolve_creds: C
     # endpoints (api.kimi.com/coding, /anthropic gateways) without per-provider branches.
     client = _wrap_transport(req, client, final_model, raw_base_url, api_key)
     logger.debug("resolve_provider_client: %s (%s)", provider, final_model)
-    return _route_client(req, client, final_model)
+    from agent.auxiliary_wire import mark_registry_text_client
+    return mark_registry_text_client(_route_client(req, client, final_model), provider)
 
 
 def _resolve_external_process_branch(req: _ResolveRequest, creds: dict[str, Any]) -> _ResolveResult:
@@ -5808,17 +5809,14 @@ def _compat_model(client: Any, model: Optional[str], cached_default: Optional[st
 def _get_cached_client(
     provider: str, model: str | None = None, async_mode: bool = False, base_url: str | None = None,
     api_key: str | None = None, api_mode: str | None = None, main_runtime: Optional[dict[str, Any]] = None,
-    is_vision: bool = False, task: Optional[str] = None,
+    is_vision: bool = False, task: Optional[str] = None, strict_route: Any = None,
 ) -> tuple[Optional[Any], Optional[str]]:
-    """Get or create a cached client for the given provider.
-
-    Async clients bind to the loop they were created on, so every async hit validates the cached
-    loop is the current, open loop; stale entries are replaced in place (bounded, no cross-loop reuse).
-
-    This keeps cache size bounded to one entry per unique provider config, preventing the fd-exhaustion that
-    previously occurred in long-running gateways where recycled worker threads created unbounded entries
-    (#10200).
-    """
+    """Bounded per-config cache; async hits require the same live owner loop (#10200)."""
+    if strict_route is not None:
+        with strict_route.resolution_scope():
+            return _get_cached_client(
+                provider, model, async_mode, base_url, api_key, api_mode, main_runtime,
+                is_vision=is_vision, task=task)
     # A bare llama.cpp alias keys on the live local endpoint: a restarted server (new port/key)
     # must not be served the old client, and a stopped one resolves to nothing, not a cloud client.
     from agent.auxiliary_local_runtime import bare_llamacpp_endpoint
@@ -7195,11 +7193,14 @@ def _resolve_call_client(
     task: Optional[str], *, provider: Optional[str], model: Optional[str], base_url: Optional[str],
     api_key: Optional[str], resolved_provider: str, resolved_model: Optional[str],
     resolved_base_url: Optional[str], resolved_api_key: Optional[str],
-    resolved_api_mode: Optional[str], main_runtime: Optional[dict[str, Any]], async_mode: bool,
+    resolved_api_mode: Optional[str], main_runtime: Optional[dict[str, Any]], async_mode: bool, strict_route: Any = None,
 ) -> _ResolvedAuxRoute:
     """Resolve the client for one aux call: vision chain, or cached text client with the
     explicit-provider fallback_chain / auto-chain rescue; RuntimeError when nothing is configured."""
     effective_provider = resolved_provider
+    if strict_route:
+        if (resolved_provider, resolved_model) != (provider, model):
+            raise ValueError("strict_route changed during route resolution")
     if task == "vision":
         effective_provider, client, final_model = resolve_vision_provider_client(
             provider=resolved_provider if resolved_provider != "auto" else provider,
@@ -7218,8 +7219,10 @@ def _resolve_call_client(
         client, final_model = _get_cached_client(
             resolved_provider, resolved_model, async_mode=async_mode, base_url=resolved_base_url,
             api_key=resolved_api_key, api_mode=resolved_api_mode, main_runtime=main_runtime,
-            task=task)
+            task=task, **({"strict_route": strict_route} if strict_route else {}))
         effective_provider = _effective_provider_for_client(client, resolved_provider)
+        if strict_route:
+            strict_route.check_client(client, final_model, effective_provider)
         if client is None:
             # Explicit provider with no credentials: honor the task fallback_chain before
             # raising (fallback entries may use OAuth / credential-pool auth).
@@ -7264,6 +7267,7 @@ class _PreparedAuxRequest(NamedTuple):
     effective_timeout: float
     effective_extra_body: dict[str, Any]
     base_info: str
+    strict_text_route: Any = None
 
 
 def _prepare_aux_request(
@@ -7272,11 +7276,17 @@ def _prepare_aux_request(
     temperature: Optional[float], max_tokens: Optional[int], tools: Optional[list],
     timeout: Optional[float], extra_body: Optional[dict], reasoning_config: Optional[dict],
     extra_headers: Optional[dict[str, str]], api_mode: Optional[str],
-    route_info: Optional[dict[str, str]], async_mode: bool,
+    route_info: Optional[dict[str, str]], async_mode: bool, strict_route: bool = False,
 ) -> _PreparedAuxRequest:
-    """Shared head of call_llm/async_call_llm: resolve route + client, publish it, build request kwargs.
-    Sync-only: compression fast lane, per-request ``extra_headers``, and ``base_info`` falling
-    back to the resolved base_url when the client exposes none."""
+    """Shared route/client resolution and shaping; sync also supports compression and headers."""
+    from agent.auxiliary_wire import StrictTextRoute
+
+    strict_text_route = StrictTextRoute.parse(provider, model, task) if strict_route else None
+    if strict_text_route:
+        if not messages or any(not isinstance(m, dict) or not isinstance(m.get("content"), str) for m in messages):
+            raise ValueError("strict_route supports text messages only")
+        if tools or extra_body or extra_headers or api_mode or base_url or api_key:
+            raise ValueError("strict_route does not support task/transport/body overrides")
     resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
         task, provider, model, base_url, api_key)
     if api_mode:
@@ -7287,11 +7297,10 @@ def _prepare_aux_request(
         task, provider=provider, model=model, base_url=base_url, api_key=api_key,
         resolved_provider=resolved_provider, resolved_model=resolved_model,
         resolved_base_url=resolved_base_url, resolved_api_key=resolved_api_key,
-        resolved_api_mode=resolved_api_mode, main_runtime=main_runtime, async_mode=async_mode,
+        resolved_api_mode=resolved_api_mode, main_runtime=main_runtime, async_mode=async_mode, strict_route=strict_text_route,
     )
     effective_timeout = _effective_aux_timeout(task, timeout)
-    # Codex-Responses-only: real SDK clients reject an unrecognized ``no_progress_timeout``
-    # kwarg, so only resolve/forward it when the route is actually a Codex stream (#108104).
+    # Only Codex streams accept the no_progress_timeout kwarg (#108104).
     no_progress_timeout = (
         _get_task_no_progress_timeout(task)
         if isinstance(client, (CodexAuxiliaryClient, AsyncCodexAuxiliaryClient)) else None
@@ -7328,10 +7337,12 @@ def _prepare_aux_request(
     client_base = str(getattr(client, "base_url", "") or "")
     if _is_anthropic_compat_endpoint(request_provider, client_base):
         kwargs["messages"] = _convert_openai_images_to_anthropic(kwargs["messages"])
+    if strict_route:
+        strict_text_route.check_request(kwargs)
     return _PreparedAuxRequest(
         client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, effective_timeout,
-        effective_extra_body, base_info)
+        effective_extra_body, base_info, strict_text_route)
 
 
 def _outcome(call: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, Optional[Exception]]:
@@ -7851,7 +7862,7 @@ def call_llm(
     timeout: float | None = None, extra_body: dict | None = None, reasoning_config: Optional[dict] = None,
     extra_headers: Optional[dict[str, str]] = None, api_mode: str | None = None, stream: bool = False,
     stream_options: dict | None = None, route_info: Optional[dict[str, str]] = None,
-    latency_info: Optional[dict[str, int]] = None,
+    latency_info: Optional[dict[str, int]] = None, strict_route: bool = False,
 ) -> Any:
     """Run an auxiliary LLM request, applying the configured task limit."""
     queue_started_at = time.monotonic()
@@ -7880,7 +7891,7 @@ def call_llm(
                 main_runtime=main_runtime, messages=messages, temperature=temperature,
                 max_tokens=max_tokens, tools=tools, timeout=timeout, extra_body=extra_body,
                 reasoning_config=reasoning_config, extra_headers=extra_headers, api_mode=api_mode,
-                stream=stream, stream_options=stream_options, route_info=route_info,
+                stream=stream, stream_options=stream_options, route_info=route_info, strict_route=strict_route,
             )
         if stream and semaphore is not None:
             stream_semaphore = semaphore
@@ -7906,38 +7917,6 @@ def _release_sync_semaphore_after_stream(stream: Any, semaphore: threading.Bound
         finally:
             semaphore.release()
 
-
-def _plan_aux_call(
-    task: Optional[str], *, async_mode: bool, provider: Optional[str], model: Optional[str],
-    base_url: Optional[str], api_key: Optional[str], main_runtime: Optional[dict[str, Any]],
-    messages: list, temperature: Optional[float], max_tokens: Optional[int], tools: Optional[list],
-    timeout: Optional[float], extra_body: Optional[dict], reasoning_config: Optional[dict],
-    extra_headers: Optional[dict[str, str]], api_mode: Optional[str],
-    route_info: Optional[dict[str, str]],
-) -> tuple[_PreparedAuxRequest, dict[str, Any], dict[str, Any]]:
-    """Shared head of both call impls: prepare the request and bundle the kwargs the recovery
-    drivers pass to ``_retry_same_provider_*`` / ``_call_fallback_candidate_*``. One immutable
-    runtime snapshot for keying/resolution/retries/fallbacks, so a concurrent /model switch
-    can't mix key and client from different runtimes."""
-    main_runtime = _normalize_main_runtime(main_runtime)
-    req = _prepare_aux_request(
-        task, provider=provider, model=model, base_url=base_url, api_key=api_key,
-        main_runtime=main_runtime, messages=messages, temperature=temperature,
-        max_tokens=max_tokens, tools=tools, timeout=timeout, extra_body=extra_body,
-        reasoning_config=reasoning_config, extra_headers=extra_headers,
-        api_mode=api_mode, route_info=route_info, async_mode=async_mode,
-    )
-    candidate_kwargs = dict(
-        task=task, messages=messages, temperature=temperature, max_tokens=max_tokens,
-        tools=tools, effective_timeout=req.effective_timeout,
-        effective_extra_body=req.effective_extra_body, reasoning_config=reasoning_config,
-    )
-    retry_kwargs = dict(
-        candidate_kwargs, resolved_base_url=req.resolved_base_url,
-        resolved_api_key=req.resolved_api_key, resolved_api_mode=req.resolved_api_mode,
-        main_runtime=main_runtime, final_model=req.final_model, extra_headers=extra_headers,
-    )
-    return req, retry_kwargs, candidate_kwargs
 
 
 def _should_retry_same_provider(task: Optional[str], failure: aux_errors.Failure, tag: str) -> bool:
@@ -7991,21 +7970,32 @@ def _call_llm_impl(
     temperature: Optional[float] = None, max_tokens: int | None = None, tools: list | None = None,
     timeout: float | None = None, extra_body: dict | None = None, reasoning_config: Optional[dict] = None,
     extra_headers: Optional[dict[str, str]] = None, api_mode: str | None = None, stream: bool = False,
-    stream_options: dict | None = None, route_info: Optional[dict[str, str]] = None,
+    stream_options: dict | None = None, route_info: Optional[dict[str, str]] = None, strict_route: bool = False,
 ) -> Any:
     """Centralized synchronous LLM call: resolve provider/model, auth, kwargs, fallbacks.
     task: aux task whose provider:model comes from config (ignored if provider set); api_mode
     overrides task config; timeout=None reads auxiliary.{task}.timeout; extra_headers override
     client defaults. stream=True returns the raw SDK stream (caller consumes/falls back)
     instead of a validated response. RuntimeError if no provider is configured."""
+    from agent.auxiliary_wire import _plan_aux_call
+
     req, retry_kwargs, candidate_kwargs = _plan_aux_call(
         task, async_mode=False, provider=provider, model=model, base_url=base_url,
         api_key=api_key, main_runtime=main_runtime, messages=messages,
         temperature=temperature, max_tokens=max_tokens, tools=tools, timeout=timeout,
         extra_body=extra_body, reasoning_config=reasoning_config,
-        extra_headers=extra_headers, api_mode=api_mode, route_info=route_info,
+        extra_headers=extra_headers, api_mode=api_mode, route_info=route_info, strict_route=strict_route,
     )
     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
+    if strict_route:
+        from agent.auxiliary_wire import prepare_chat_messages
+
+        if stream:
+            raise ValueError("strict_route does not support streaming")
+        create = req.strict_text_route.once(client, prepare_chat_messages(client, kwargs))
+        return _validate_llm_response(
+            _relay_sync_completion(client, kwargs, provider=request_provider, create=create),
+            task, provider=request_provider, base_url=req.base_info, client=client)
     # Streaming path (MoA aggregator): return the raw SDK stream, skipping validation and
     # the fallback chain (they assume a complete response); the caller owns reassembly/fallback.
     if stream:
@@ -8019,17 +8009,7 @@ def _call_llm_impl(
         return _relay_sync_stream(client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode)
 
     def _primary() -> Any:
-        # Retry on the same provider for a transient transport blip (connection reset / streaming-close /
-        # incomplete chunked read / 5xx / 408) before the except-chain below escalates to provider/model
-        # fallback. A dropped connection shouldn't abandon an otherwise-healthy provider — this especially
-        # matters for pinned auxiliary calls like MoA reference advisors, where "fallback to another
-        # provider" is not a meaningful recovery (the advisor is a specific model), so a transient blip that
-        # isn't retried simply loses that advisor for the turn (root of the run2 double-advisor "Connection
-        # error" collapse — a genuine upstream blip hitting both parallel advisors at once). Attempts are
-        # bounded and use exponential backoff. Count is configurable via auxiliary.transient_retries
-        # (default 2 retries → 3 total attempts); a second/third failure or any non-transient error falls
-        # through to ``first_err`` and the existing fallback handling unchanged. Unified home for the
-        # transient retry every auxiliary task shares. (PR #16587)
+        # Transient retries and recovery below own the policy, not the SDK.
         return _validate_llm_response(
             _relay_sync_completion(
                 client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode,
@@ -8147,7 +8127,7 @@ async def async_call_llm(
     api_key: str | None = None, main_runtime: Optional[dict[str, Any]] = None, messages: list,
     temperature: Optional[float] = None, max_tokens: int | None = None, tools: list | None = None,
     timeout: float | None = None, extra_body: dict | None = None, reasoning_config: Optional[dict] = None,
-    route_info: Optional[dict[str, str]] = None,
+    route_info: Optional[dict[str, str]] = None, strict_route: bool = False,
 ) -> Any:
     """Run an asynchronous auxiliary LLM request under the configured limit."""
     semaphore = _acquire_async_aux_semaphore(task)
@@ -8159,7 +8139,7 @@ async def async_call_llm(
                 task=task, provider=provider, model=model, base_url=base_url, api_key=api_key,
                 main_runtime=main_runtime, messages=messages, temperature=temperature,
                 max_tokens=max_tokens, tools=tools, timeout=timeout, extra_body=extra_body,
-                reasoning_config=reasoning_config, route_info=route_info,
+                reasoning_config=reasoning_config, route_info=route_info, strict_route=strict_route,
             )
     finally:
         if semaphore is not None:
@@ -8171,18 +8151,27 @@ async def _async_call_llm_impl(
     api_key: str | None = None, main_runtime: Optional[dict[str, Any]] = None, messages: list,
     temperature: Optional[float] = None, max_tokens: int | None = None, tools: list | None = None,
     timeout: float | None = None, extra_body: dict | None = None, reasoning_config: Optional[dict] = None,
-    route_info: Optional[dict[str, str]] = None,
+    route_info: Optional[dict[str, str]] = None, strict_route: bool = False,
 ) -> Any:
     """Centralized asynchronous LLM call; see call_llm() for full documentation.
     No per-request header / api_mode override on the async entry point."""
+    from agent.auxiliary_wire import _plan_aux_call
+
     req, retry_kwargs, candidate_kwargs = _plan_aux_call(
         task, async_mode=True, provider=provider, model=model, base_url=base_url,
         api_key=api_key, main_runtime=main_runtime, messages=messages,
         temperature=temperature, max_tokens=max_tokens, tools=tools, timeout=timeout,
         extra_body=extra_body, reasoning_config=reasoning_config,
-        extra_headers=None, api_mode=None, route_info=route_info,
+        extra_headers=None, api_mode=None, route_info=route_info, strict_route=strict_route,
     )
     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
+    if strict_route:
+        from agent.auxiliary_wire import prepare_chat_messages
+
+        create = req.strict_text_route.once(client, prepare_chat_messages(client, kwargs))
+        return _validate_llm_response(
+            await _relay_async_completion(client, kwargs, provider=request_provider, create=create),
+            task, provider=request_provider, base_url=req.base_info, client=client)
     _force_stream_async = _provider_requires_stream(request_provider, req.base_info or req.resolved_base_url)
 
     async def _acreate(_kwargs: dict[str, Any]) -> Any:
