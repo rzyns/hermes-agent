@@ -75,7 +75,7 @@ Strict mode does not grant permission to use any model or credentials. The defau
 
 ### Qualified scope
 
-Currently strict mode supports only the canonical `deepseek` provider, an explicit
+The DeepSeek strict route supports only the canonical `deepseek` provider, an explicit
 model id (letters/digits/underscore/dot/hyphen; not `auto`, `default`, or `latest`),
 text messages, no auxiliary task and no auth-profile override. It requires the
 unwrapped OpenAI Chat Completions SDK client at `https://api.deepseek.com` or
@@ -130,16 +130,72 @@ or changed strict route. Provider/transport/invalid-response errors propagate
 without another selection or send. A failure is not a reason to retry in plugin
 code unless the operator has separately authorized that new call.
 
+### Qualified subscription Codex route
+
+One ChatGPT-subscription route is also qualified, with exact values only:
+
+```python
+result = ctx.llm.complete(
+    messages=[{"role": "user", "content": writer_input}],
+    provider="openai-codex",
+    model="gpt-6.2-astra",
+    strict_route=True,
+    reasoning_effort="high",
+    timeout=120,
+    purpose="writer",
+)
+```
+
+`reasoning_effort` is accepted only with `strict_route=True` and only on this route;
+any other value, a missing value, another model/alias/suffix, the `codex` alias,
+a task or an auth-profile override is refused before any credential is read.
+Provider/model allowlists still apply.
+
+- **Credential:** only the active profile's `auth.json` Codex OAuth access token,
+  taken from a plain byte read (no lock, migration, corrupt-file backup or write)
+  and accepted only while its JWT `exp` is in the future. The credential pool,
+  pool rotation, token refresh, the global-root auth fallback and the ordinary
+  pool-then-singleton lookup are not consulted; an absent, unreadable, malformed,
+  expired or opaque token raises `RuntimeError` with no fallback and no content in
+  the message.
+- **Endpoint:** `https://chatgpt.com/backend-api/codex` only. A
+  `HERMES_CODEX_BASE_URL` override, a named custom `providers.openai-codex` entry
+  or configured model header overrides are refused (the same admission/drift
+  binding as DeepSeek applies before the credential read).
+- **Client:** built for this one request (never cached): the SDK over its own
+  plain `httpx` client, not the shared keepalive builder. It has no request hooks,
+  so no zstd body compression and no plain-JSON resend after a bare 400; SDK and
+  transport retries, redirects and ambient proxy/TLS environment (`trust_env`) are
+  off; default TLS verification applies; only the Codex identity headers are set.
+  The request owns the client from allocation and closes it on every exit,
+  including refusals during preparation and async cancellation.
+- **Wire:** the existing Codex Responses adapter shapes the request. Its final
+  SDK kwargs must carry exactly `model="gpt-6.2-astra"`,
+  `reasoning={"effort": "high", "summary": "auto"}`, `stream=True`, `store=False`
+  and no other fields than the adapter's own text-request set; a downgrade,
+  removal or substitution is refused before the send. `max_tokens` and
+  `temperature` are not sent on this wire (the Codex endpoint rejects them).
+- Failure (timeout, quota, auth, malformed stream) propagates after one send,
+  without refresh, retry or fallback.
+
+The same Relay/re-entry guard as the DeepSeek route applies. This is an offline-
+qualified client-side pin: it does not establish that the account is entitled to
+the model, that the server honours the requested effort, or live availability.
+
 ### Limits and offline evidence
 
 This is a **client-side route pin**, not a guarantee about provider-side aliases,
 server/proxy internals, response model naming, cost/spend limits, exactly-once
-server execution after a timeout, or scheduler approval. No claim is made for OAuth,
-Codex/Responses/Anthropic/Bedrock/native-provider adapters, aggregator or virtual
-routes; these are rejected rather than assumed to have safe inner recovery.
+server execution after a timeout, or scheduler approval. Apart from the one Codex
+route above, no claim is made for OAuth, Codex/Responses/Anthropic/Bedrock/
+native-provider adapters, aggregator or virtual routes; these are rejected rather
+than assumed to have safe inner recovery.
 A custom host HTTP transport is still trusted host infrastructure, not a sandbox
 against malicious transport code or an in-process plugin mutating SDK objects.
 
+`tests/agent/test_plugin_llm_strict_codex_route.py` drives the Codex route through
+the real facade, dispatcher, Codex adapter, SDK and httpx/httpcore constructors;
+only httpcore's TCP connect is replaced by an in-memory HTTP/1.1 peer.
 `tests/agent/test_plugin_llm_strict_route.py` runs the real facade, trust reader,
 route planning and host dispatcher into real sync/async SDKs backed by synthetic
 HTTP transports. It proves legacy missing-credential fallback and default

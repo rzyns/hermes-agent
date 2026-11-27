@@ -464,6 +464,15 @@ def _structured_spec(
                 json_mode=json_mode, json_schema=json_schema, schema_name=schema_name)
 
 
+def _strict_host_kwargs(kw: dict[str, Any]) -> dict[str, Any]:
+    """Strict-only ``call_llm`` kwargs; the default route gets none of these keys."""
+    if not kw.get("strict_route"):
+        return {}
+    effort = kw["reasoning_effort"]
+    return {"strict_route": True,
+            **({"reasoning_config": {"enabled": True, "effort": effort}} if effort is not None else {})}
+
+
 class PluginLlm:
     """Host-owned LLM access for one trusted plugin.
 
@@ -488,20 +497,20 @@ class PluginLlm:
         temperature: Optional[float] = None, max_tokens: Optional[int] = None,
         timeout: Optional[float] = None, agent_id: Optional[str] = None, profile: Optional[str] = None,
         purpose: Optional[str] = None, task: Optional[str] = None, strict_route: bool = False,
+        reasoning_effort: Optional[str] = None,
     ) -> PluginLlmCompleteResult:
         """Run a host-owned chat completion against the user's active model.
 
         ``provider``/``model``/``agent_id``/``profile`` are each gated by
         ``plugins.entries.<id>.llm.allow_*_override``. ``task`` routes through a
         plugin-registered auxiliary slot (see :func:`_check_task`).
-        ``strict_route=True`` pins a qualified direct text route with no recovery;
-        currently only explicit DeepSeek/model with no task/profile is supported.
-        Unsupported routes fail closed (see the plugin LLM access guide)."""
+        ``strict_route=True`` pins a qualified route with no recovery: explicit
+        DeepSeek/model, or ``openai-codex``/``gpt-6.2-astra`` with
+        ``reasoning_effort="high"`` (the only route taking ``reasoning_effort``),
+        with no task/profile. Unsupported routes fail closed (see the plugin LLM
+        access guide)."""
         agent, kw = self._gate(provider, model, agent_id, profile, task, messages, temperature, max_tokens, timeout)
-        if strict_route:
-            if profile:
-                raise ValueError("strict_route does not support auth profile overrides")
-            kw["strict_route"] = strict_route
+        self._strict_options(kw, strict_route, profile, reasoning_effort)
         return self._finish("complete", agent, kw, self._invoke_sync(kw), purpose)
 
     def complete_structured(
@@ -525,13 +534,11 @@ class PluginLlm:
         temperature: Optional[float] = None, max_tokens: Optional[int] = None,
         timeout: Optional[float] = None, agent_id: Optional[str] = None, profile: Optional[str] = None,
         purpose: Optional[str] = None, task: Optional[str] = None, strict_route: bool = False,
+        reasoning_effort: Optional[str] = None,
     ) -> PluginLlmCompleteResult:
         """Async sibling of :meth:`complete`."""
         agent, kw = self._gate(provider, model, agent_id, profile, task, messages, temperature, max_tokens, timeout)
-        if strict_route:
-            if profile:
-                raise ValueError("strict_route does not support auth profile overrides")
-            kw["strict_route"] = strict_route
+        self._strict_options(kw, strict_route, profile, reasoning_effort)
         return self._finish("acomplete", agent, kw, await self._invoke_async(kw), purpose)
 
     async def acomplete_structured(
@@ -595,6 +602,18 @@ class PluginLlm:
         return cls(**fields, audit=audit)
 
     @staticmethod
+    def _strict_options(kw: dict[str, Any], strict_route: bool, profile: Optional[str],
+                        reasoning_effort: Optional[str]) -> None:
+        """After the trust gate: strict mode and its only per-request reasoning option."""
+        if reasoning_effort is not None and not strict_route:
+            raise ValueError("reasoning_effort is only supported with strict_route")
+        if strict_route:
+            if profile:
+                raise ValueError("strict_route does not support auth profile overrides")
+            kw["strict_route"] = True
+            kw["reasoning_effort"] = reasoning_effort
+
+    @staticmethod
     def _host_kwargs(kw: dict[str, Any]) -> tuple[dict[str, Any], Optional[dict[str, str]]]:
         """Call kwargs → ``call_llm`` kwargs. The auth profile rides in
         ``extra_body.metadata.auth_profile``; ``route_info`` is only requested when
@@ -606,7 +625,7 @@ class PluginLlm:
         return dict(task=kw["task"], provider=kw["provider_override"], model=kw["model_override"],
                     messages=kw["messages"], temperature=kw["temperature"], max_tokens=kw["max_tokens"],
                     timeout=kw["timeout"], extra_body=merged_extra or None, route_info=route_info,
-                    **({"strict_route": True} if kw.get("strict_route") else {})), route_info
+                    **_strict_host_kwargs(kw)), route_info
 
     @staticmethod
     def _attributed(kw: dict[str, Any], response: Any, route_info: Optional[dict[str, str]]) -> tuple[str, str, Any]:

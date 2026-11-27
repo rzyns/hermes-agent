@@ -1347,9 +1347,11 @@ class _CodexStreamGuard:
 class _CodexCompletionsAdapter:
     """Drop-in shim routing chat.completions.create() kwargs through Codex Responses streaming."""
 
-    def __init__(self, real_client: OpenAI, model: str):
+    def __init__(self, real_client: OpenAI, model: str, wire_check: Optional[Callable[[dict], None]] = None):
         self._client = real_client
         self._model = model
+        # Strict request-scoped clients only: refuse the final Responses kwargs before the send.
+        self._wire_check = wire_check
 
     def _build_responses_kwargs(self, kwargs: dict[str, Any]) -> tuple[dict[str, Any], str, Any]:
         """chat.completions kwargs → Responses API kwargs, ``(resp_kwargs, model, timeout)``; mirrors codex.py::build_kwargs."""
@@ -1523,6 +1525,8 @@ class _CodexCompletionsAdapter:
         wire_aliases = resp_kwargs.pop("_wire_aliases", None) or {}
         issuer_kind = resp_kwargs.pop("_issuer_kind", None)
         issuer_model = str(resp_kwargs.get("model") or model)
+        if self._wire_check is not None:
+            self._wire_check({**resp_kwargs, "stream": True})
         total_timeout = timeout if isinstance(timeout, (int, float)) and timeout > 0 else None
         guard = _CodexStreamGuard(self._client, total_timeout, no_progress_timeout=kwargs.get("no_progress_timeout"))
         deadline_hit = False
@@ -1622,9 +1626,9 @@ _AsyncAnthropicCompletionsAdapter = _AsyncCompletionsAdapter  # imported by test
 class CodexAuxiliaryClient:
     """OpenAI-client-compatible wrapper routing through the Codex Responses API (.api_key/.base_url for introspection)."""
 
-    def __init__(self, real_client: OpenAI, model: str):
+    def __init__(self, real_client: OpenAI, model: str, wire_check: Optional[Callable[[dict], None]] = None):
         self._real_client = real_client
-        self.chat = _ChatShim(_CodexCompletionsAdapter(real_client, model))
+        self.chat = _ChatShim(_CodexCompletionsAdapter(real_client, model, wire_check))
         self.api_key = real_client.api_key
         self.base_url = real_client.base_url
 
@@ -5814,9 +5818,9 @@ def _get_cached_client(
     """Bounded per-config cache; async hits require the same live owner loop (#10200)."""
     if strict_route is not None:
         with strict_route.resolution_scope():
-            return _get_cached_client(
+            return strict_route.select_client(lambda: _get_cached_client(
                 provider, model, async_mode, base_url, api_key, api_mode, main_runtime,
-                is_vision=is_vision, task=task)
+                is_vision=is_vision, task=task), async_mode)
     # A bare llama.cpp alias keys on the live local endpoint: a restarted server (new port/key)
     # must not be served the old client, and a stopped one resolves to nothing, not a cloud client.
     from agent.auxiliary_local_runtime import bare_llamacpp_endpoint
@@ -7276,12 +7280,11 @@ def _prepare_aux_request(
     temperature: Optional[float], max_tokens: Optional[int], tools: Optional[list],
     timeout: Optional[float], extra_body: Optional[dict], reasoning_config: Optional[dict],
     extra_headers: Optional[dict[str, str]], api_mode: Optional[str],
-    route_info: Optional[dict[str, str]], async_mode: bool, strict_route: bool = False,
+    route_info: Optional[dict[str, str]], async_mode: bool, strict_route: Any = None,
 ) -> _PreparedAuxRequest:
-    """Shared route/client resolution and shaping; sync also supports compression and headers."""
-    from agent.auxiliary_wire import StrictTextRoute
-
-    strict_text_route = StrictTextRoute.parse(provider, model, task) if strict_route else None
+    """Shared route/client resolution and shaping; sync also supports compression and headers.
+    ``strict_route`` is the admitted strict route object (owned and released by the caller)."""
+    strict_text_route = strict_route
     if strict_text_route:
         if not messages or any(not isinstance(m, dict) or not isinstance(m.get("content"), str) for m in messages):
             raise ValueError("strict_route supports text messages only")
@@ -7337,7 +7340,7 @@ def _prepare_aux_request(
     client_base = str(getattr(client, "base_url", "") or "")
     if _is_anthropic_compat_endpoint(request_provider, client_base):
         kwargs["messages"] = _convert_openai_images_to_anthropic(kwargs["messages"])
-    if strict_route:
+    if strict_text_route:
         strict_text_route.check_request(kwargs)
     return _PreparedAuxRequest(
         client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
@@ -7977,7 +7980,7 @@ def _call_llm_impl(
     overrides task config; timeout=None reads auxiliary.{task}.timeout; extra_headers override
     client defaults. stream=True returns the raw SDK stream (caller consumes/falls back)
     instead of a validated response. RuntimeError if no provider is configured."""
-    from agent.auxiliary_wire import _plan_aux_call
+    from agent.auxiliary_wire import _plan_aux_call, prepare_chat_messages
 
     req, retry_kwargs, candidate_kwargs = _plan_aux_call(
         task, async_mode=False, provider=provider, model=model, base_url=base_url,
@@ -7988,14 +7991,15 @@ def _call_llm_impl(
     )
     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
     if strict_route:
-        from agent.auxiliary_wire import prepare_chat_messages
-
-        if stream:
-            raise ValueError("strict_route does not support streaming")
-        create = req.strict_text_route.once(client, prepare_chat_messages(client, kwargs))
-        return _validate_llm_response(
-            _relay_sync_completion(client, kwargs, provider=request_provider, create=create),
-            task, provider=request_provider, base_url=req.base_info, client=client)
+        try:
+            if stream:
+                raise ValueError("strict_route does not support streaming")
+            create = req.strict_text_route.once(client, prepare_chat_messages(client, kwargs))
+            return _validate_llm_response(
+                _relay_sync_completion(client, kwargs, provider=request_provider, create=create),
+                task, provider=request_provider, base_url=req.base_info, client=client)
+        finally:
+            req.strict_text_route.release()
     # Streaming path (MoA aggregator): return the raw SDK stream, skipping validation and
     # the fallback chain (they assume a complete response); the caller owns reassembly/fallback.
     if stream:
@@ -8155,7 +8159,7 @@ async def _async_call_llm_impl(
 ) -> Any:
     """Centralized asynchronous LLM call; see call_llm() for full documentation.
     No per-request header / api_mode override on the async entry point."""
-    from agent.auxiliary_wire import _plan_aux_call
+    from agent.auxiliary_wire import _plan_aux_call, prepare_chat_messages
 
     req, retry_kwargs, candidate_kwargs = _plan_aux_call(
         task, async_mode=True, provider=provider, model=model, base_url=base_url,
@@ -8166,12 +8170,13 @@ async def _async_call_llm_impl(
     )
     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
     if strict_route:
-        from agent.auxiliary_wire import prepare_chat_messages
-
-        create = req.strict_text_route.once(client, prepare_chat_messages(client, kwargs))
-        return _validate_llm_response(
-            await _relay_async_completion(client, kwargs, provider=request_provider, create=create),
-            task, provider=request_provider, base_url=req.base_info, client=client)
+        try:
+            create = req.strict_text_route.once(client, prepare_chat_messages(client, kwargs))
+            return _validate_llm_response(
+                await _relay_async_completion(client, kwargs, provider=request_provider, create=create),
+                task, provider=request_provider, base_url=req.base_info, client=client)
+        finally:
+            req.strict_text_route.release()
     _force_stream_async = _provider_requires_stream(request_provider, req.base_info or req.resolved_base_url)
 
     async def _acreate(_kwargs: dict[str, Any]) -> Any:
