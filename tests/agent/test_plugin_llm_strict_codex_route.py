@@ -428,7 +428,7 @@ def test_strict_codex_failure_never_refreshes_rotates_or_falls_back(rig, async_m
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
-@pytest.mark.parametrize("credential", ["absent", "expired", "not-jwt", "blank", "pool-only"])
+@pytest.mark.parametrize("credential", ["absent", "expired", "not-jwt", "two-part-jwt", "inf-exp", "blank", "pool-only"])
 def test_strict_codex_unusable_credential_fails_closed(rig, monkeypatch, async_mode, credential):
     if credential in {"absent", "pool-only"}:
         rig.auth_file.unlink()
@@ -439,7 +439,14 @@ def test_strict_codex_unusable_credential_fails_closed(rig, monkeypatch, async_m
             pool = type("Pool", (), {"select": lambda self, **kw: entry, "has_credentials": lambda self: True})()
             monkeypatch.setattr(ac, "_load_pool_with_credentials", lambda *a, **k: rig.activities.append("pool") or pool)
     else:
-        token = {"expired": _jwt(exp_offset=-60), "not-jwt": "synthetic-opaque-token", "blank": "  "}[credential]
+        if credential == "two-part-jwt":
+            token = _jwt().rsplit(".", 1)[0]
+        elif credential == "inf-exp":
+            header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=").decode()
+            payload = base64.urlsafe_b64encode(b'{"exp": Infinity}').rstrip(b"=").decode()
+            token = f"{header}.{payload}.synthetic-signature"
+        else:
+            token = {"expired": _jwt(exp_offset=-60), "not-jwt": "synthetic-opaque-token", "blank": "  "}[credential]
         write_auth(rig, json.dumps({"version": 1, "providers": {PROVIDER: {
             "tokens": {"access_token": token, "refresh_token": "synthetic-refresh"}}}}).encode())
     with pytest.raises(RuntimeError, match="strict_route primary client unavailable"):
@@ -623,17 +630,14 @@ def test_strict_codex_ignores_ambient_tls_environment(rig, monkeypatch, async_mo
     start_tls = _FakeTcp.start_tls
 
     def observe_tls(self, ssl_context, server_hostname=None, timeout=None):
-        # Earlier ordinary-route tests call install_truststore(), wrapping the stdlib
-        # context in truststore.SSLContext whose own get_ca_certs() is unimplemented.
-        inner = getattr(ssl_context, "_ctx", ssl_context)
-        roots = frozenset(inner.get_ca_certs(binary_form=True))
+        roots = frozenset(ssl_context.get_ca_certs(binary_form=True))
         contexts.append((type(ssl_context), ssl_context.verify_mode, ssl_context.check_hostname, roots))
         return start_tls(self, ssl_context, server_hostname, timeout)
 
     monkeypatch.setattr(_FakeTcp, "start_tls", observe_tls)
     assert strict(rig, async_mode).text == REPLY
     (baseline,) = contexts
-    assert baseline[1:3] == (ssl.CERT_REQUIRED, True) and baseline[3]
+    assert baseline[0].__module__ == "ssl" and baseline[1:3] == (ssl.CERT_REQUIRED, True) and baseline[3]
     assert len(rig.requests) == 1
 
     override = rig.home / "synthetic-ca-override"
@@ -650,6 +654,17 @@ def test_strict_codex_ignores_ambient_tls_environment(rig, monkeypatch, async_mo
     assert body["model"] == MODEL and body["reasoning"]["effort"] == EFFORT
     assert len(rig.clients) == 2 and all(client._client.is_closed for client in rig.clients)
     assert rig.selections == [] and recovery_activity(rig) == []
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_strict_codex_omits_temperature_and_max_tokens_from_wire(rig, async_mode):
+    result = strict(rig, async_mode, temperature=0.3)
+    assert (result.text, result.provider, result.model) == (REPLY, PROVIDER, MODEL)
+    assert len(rig.requests) == 1
+    body = json.loads(rig.requests[0].content)
+    assert body["model"] == MODEL and body["reasoning"] == {"effort": EFFORT, "summary": "auto"}
+    assert not {"temperature", "max_tokens", "max_output_tokens"} & set(body)
+    assert len(rig.clients) == 1 and rig.clients[0]._client.is_closed
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
@@ -712,7 +727,7 @@ def test_strict_codex_valid_read_leaves_auth_directory_unchanged(rig, async_mode
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
-@pytest.mark.parametrize("refusal", ["hook", "env-trust", "replay-class", "request-extra"])
+@pytest.mark.parametrize("refusal", ["hook", "env-trust", "replay-class", "tls-verify", "request-extra"])
 def test_strict_codex_closes_allocated_client_on_early_refusal(rig, monkeypatch, async_mode, refusal):
     if refusal == "hook":
         rig.mutate = lambda client: client._client.event_hooks["request"].append(lambda request: None)
@@ -725,6 +740,8 @@ def test_strict_codex_closes_allocated_client_on_early_refusal(rig, monkeypatch,
             client._client.__class__ = codex_zstd_replay_client_cls(False)
 
         rig.mutate = swap
+    elif refusal == "tls-verify":
+        rig.mutate = lambda client: setattr(client._client._transport._pool._ssl_context, "check_hostname", False)
     else:
         build = ac._build_call_kwargs
 

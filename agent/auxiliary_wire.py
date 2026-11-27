@@ -8,7 +8,9 @@ from copy import deepcopy
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
+import math
 import re
+import ssl
 import threading
 import time
 
@@ -151,7 +153,7 @@ def _admitted_config(provider):
 _CODEX_ROUTE = ("openai-codex", "gpt-6.2-astra")
 _CODEX_REASONING = {"enabled": True, "effort": "high"}
 _CODEX_WIRE_REASONING = {"effort": "high", "summary": "auto"}
-_CODEX_REQUEST_KEYS = frozenset({"model", "messages", "timeout", "extra_body"})
+_CODEX_REQUEST_KEYS = frozenset({"model", "messages", "timeout", "extra_body", "temperature"})
 _CODEX_WIRE_KEYS = frozenset({"model", "instructions", "input", "store", "timeout", "reasoning",
                               "include", "prompt_cache_key", "stream"})
 _CODEX_IDENTITY_HEADERS = frozenset({"user-agent", "originator", "chatgpt-account-id",
@@ -178,12 +180,32 @@ def _profile_codex_access_token():
     token = tokens.get("access_token") if isinstance(tokens, dict) else None
     if not isinstance(token, str) or token.strip() != token or token.lower() in _PLACEHOLDER_KEYS:
         return None
-    try:
-        payload = token.split(".")[1]
-        exp = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["exp"]
-    except (IndexError, KeyError, TypeError, ValueError):
+    parts = token.split(".")
+    if len(parts) != 3:
         return None
-    return token if isinstance(exp, (int, float)) and exp > time.time() else None
+    try:
+        payload = parts[1]
+        exp = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["exp"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return token if (isinstance(exp, (int, float)) and not isinstance(exp, bool)
+                     and math.isfinite(exp) and exp > time.time()) else None
+
+
+def _strict_codex_ssl_context():
+    """Un-injected stdlib SSLContext pinned to certifi's CA bundle.
+
+    Avoids truststore's Linux OpenSSL backend re-reading SSL_CERT_FILE/SSL_CERT_DIR
+    during wrap_socket(), and prevents ambient OS/env TLS overrides across platforms.
+    """
+    from agent.ssl_verify import _stdlib_ssl_context_class, certifi_bundle_path
+
+    bundle = certifi_bundle_path()
+    if not bundle:
+        raise RuntimeError("strict_route primary client unavailable; fallback disabled")
+    ctx = _stdlib_ssl_context_class()(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cafile=bundle)
+    return ctx
 
 
 @dataclass(frozen=True)
@@ -214,10 +236,13 @@ class StrictCodexRoute(StrictTextRoute):
         if token is None:
             return None, None
         # Own transport, not the keepalive builder: its Codex zstd hook/replay client resends a
-        # bare 400 once as plain JSON, and it honours env proxies. The SDK (sync even for async
-        # callers: the Codex adapter runs it in a worker thread) gets no retries.
+        # bare 400 once as plain JSON, and it honours env proxies and ambient TLS env. Both
+        # Client and HTTPTransport set trust_env=False, and verify uses an un-injected stdlib
+        # SSLContext pinned to certifi so truststore cannot re-read SSL_CERT_FILE/SSL_CERT_DIR
+        # on Linux. The SDK (sync even for async callers: the Codex adapter runs it in a worker
+        # thread) gets no retries.
         http = self.own(httpx.Client(
-            transport=httpx.HTTPTransport(retries=0, trust_env=False),
+            transport=httpx.HTTPTransport(verify=_strict_codex_ssl_context(), retries=0, trust_env=False),
             trust_env=False, follow_redirects=False,
             timeout=httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0)))
         real = self.own(OpenAI(
@@ -269,10 +294,16 @@ class StrictCodexRoute(StrictTextRoute):
 
 def _strict_http_client(http, owned):
     """This request's own plain client: no replay subclass, env trust, mounts, proxy or retries."""
+    from agent.ssl_verify import _stdlib_ssl_context_class
+
     transport = getattr(http, "_transport", None)
+    pool = getattr(transport, "_pool", None)
+    ssl_ctx = getattr(pool, "_ssl_context", None)
     return (type(http) is httpx.Client and any(o is http for o in owned) and http._trust_env is False
             and not http._mounts and type(transport) is httpx.HTTPTransport
-            and type(transport._pool) is httpcore.ConnectionPool and transport._pool._retries == 0)
+            and type(pool) is httpcore.ConnectionPool and pool._retries == 0
+            and type(ssl_ctx) is _stdlib_ssl_context_class()
+            and ssl_ctx.verify_mode == ssl.CERT_REQUIRED and ssl_ctx.check_hostname is True)
 
 
 _STRICT_ROUTES = {"openai-codex": StrictCodexRoute}

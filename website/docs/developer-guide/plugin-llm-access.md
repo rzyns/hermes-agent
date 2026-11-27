@@ -166,7 +166,8 @@ Provider/model allowlists still apply.
   plain `httpx` client, not the shared keepalive builder. It has no request hooks,
   so no zstd body compression and no plain-JSON resend after a bare 400; SDK and
   transport retries, redirects and ambient proxy/TLS environment (`trust_env`) are
-  off; default TLS verification applies; only the Codex identity headers are set.
+  off; certifi TLS verification applies via an un-injected stdlib SSLContext
+  (unaffected by truststore or ambient TLS env); only the Codex identity headers are set.
   The request owns the client from allocation and closes it on every exit,
   including refusals during preparation and async cancellation.
 - **Wire:** the existing Codex Responses adapter shapes the request. Its final
